@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Slide Tutor</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="top"><a href="/" class="brand"><span>ST</span> Slide Tutor</a><button id="settings" class="quiet">Study passcode</button></header>
+  <main>
+    <section class="heading"><div><h1>Understand every slide.</h1><p>Visual explanations and revision notes from your lecture material.</p></div>
+      <div class="actions"><button id="sample" class="quiet">Try sample</button><label class="button">Upload slides<input id="upload" type="file" accept=".pdf,image/png,image/jpeg,image/webp"></label></div>
+    </section>
+    <p id="status" role="status" aria-live="polite"></p>
+    <div class="workspace" id="workspace" hidden>
+      <section class="card source">
+        <div class="toolbar"><strong id="filename"></strong><div class="controls"><button id="prev" aria-label="Previous slide">‹</button><span id="page"></span><button id="next" aria-label="Next slide">›</button></div></div>
+        <div class="viewport"><div id="visual"><canvas id="canvas" aria-label="Original slide"></canvas><div id="labels"></div></div></div>
+        <div class="toolbar bottom"><label>Zoom <input id="zoom" type="range" min="100" max="250" value="100"></label><label><input id="overlay" type="checkbox" checked> Labels</label></div>
+      </section>
+      <section class="card tutor">
+        <div class="toolbar"><strong>Slide tutor</strong><div class="controls"><select id="detail" aria-label="Revision note length"><option value="short">Short notes</option><option value="detailed">Detailed notes</option></select><button id="generate" class="button">Explain slide</button></div></div>
+        <div class="tabs"><button id="explanation" aria-pressed="true">Explanation</button><button id="notes" aria-pressed="false">Revision notes</button><button id="print" class="quiet" disabled>Save PDF</button></div>
+        <article id="result"></article>
+        <form id="ask"><label for="question">Ask about this slide</label><div class="controls"><input id="question" maxlength="1500" required placeholder="What happens here, and why?"><button class="button" id="send">Ask</button></div></form>
+        <div id="answers" aria-live="polite"></div>
+      </section>
+    </div>
+    <section id="empty" class="card empty"><h2>Open a lecture</h2><p>Upload a PDF, JPG, PNG, or WebP. Explain the slides you want to study.</p></section>
+    <div id="printout"></div>
+  </main>
+  <dialog id="dialog"><form method="dialog"><h2>Study passcode</h2><p>Enter the private passcode configured for this app.</p><input id="passcode" type="password" autocomplete="off" aria-label="Study passcode"><div class="actions"><button class="button" value="save">Save</button></div></form></dialog>
+</body>
+</html>
