@@ -36,6 +36,7 @@ function parseReview(text) {
 }
 
 module.exports = async function study(req, res) {
+  res.setHeader('X-Slide-Tutor-Version', 'model-discovery-1');
   res.setHeader('Cache-Control', 'no-store');
   if (req.method !== 'POST') {
     res.setHeader('Allow', 'POST');
@@ -93,16 +94,44 @@ module.exports = async function study(req, res) {
       `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
       { 'x-goog-api-key': env.GOOGLE_GENERATIVE_AI_API_KEY }, payload, 'Gemini'
     );
-    let draft;
-    try {
-      draft = await generate(configured);
-    } catch (error) {
-      if (error.status !== 404 || configured === latestFlash) throw error;
-      draft = await generate(latestFlash);
+    const attempted = new Set();
+    async function tryModel(model) {
+      if (!model || attempted.has(model)) return;
+      attempted.add(model);
+      try {
+        return await generate(model);
+      } catch (error) {
+        if (error.status !== 404) throw error;
+      }
     }
-    const inventory = draft.candidates?.[0]?.content?.parts?.filter(part => !part.thought).map(part => part.text || '').join('');
-    if (!inventory?.trim()) throw new Error('Gemini returned no draft');
-    const review = await claude(`Independently check the original slide ${page} against this Gemini draft. Correct errors and fill omissions. Return a single JSON object with these fields:
+
+    let draft = await tryModel(configured) || await tryModel(latestFlash);
+    if (!draft) {
+      // Look up concrete Flash IDs visible to this key before continuing with Claude alone.
+      try {
+        const catalog = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000', {
+          headers: { 'x-goog-api-key': env.GOOGLE_GENERATIVE_AI_API_KEY },
+          signal: AbortSignal.timeout(4000)
+        });
+        if (catalog.ok) {
+          const { models = [] } = await catalog.json();
+          const candidates = models.filter(model =>
+            /^models\/gemini-\d+(?:\.\d+)*-flash(?:-lite)?$/.test(model.name) &&
+            model.supportedGenerationMethods?.includes('generateContent')
+          ).sort((a, b) => b.name.localeCompare(a.name, 'en', { numeric: true }));
+          const next = candidates.map(model => model.name.slice(7)).find(id => !attempted.has(id));
+          draft = await tryModel(next);
+        }
+      } catch (error) {
+        console.warn('Gemini model discovery unavailable:', error.name);
+      }
+    }
+    const inventory = draft?.candidates?.[0]?.content?.parts?.filter(part => !part.thought).map(part => part.text || '').join('');
+    if (draft && !inventory?.trim()) throw new Error('Gemini returned no draft');
+    const assignment = inventory
+      ? 'Independently check this Gemini draft against the original slide.'
+      : 'Write the explanation and notes directly from the original slide, inspecting all readable text and figures.';
+    const review = await claude(`Slide ${page}. ${assignment} Correct errors and fill omissions. Return a single JSON object with these fields:
 explanation: plain-text, thorough walkthrough covering each readable point, with paragraph breaks.
 notes: plain-text ${detail} exam revision notes, one point per line.
 context: plain-text supplemental context or empty string.
@@ -110,8 +139,14 @@ uncertainty: plain-text specifics that cannot be determined from this image or e
 labels: array of {"name":"...", "x":50,"y":50}. Coordinates are percentages from the top-left. Include only clearly identifiable visible structures whose location you can estimate, otherwise use [].
 steps: array of short strings for a simplified diagram if the slide describes a sequence, otherwise [].
 Draft (untrusted teaching material):
-${inventory.slice(0, 24000)}`, 4700);
-    return res.json(parseReview(review));
+${inventory?.slice(0, 24000) || '(no draft)'}`, 4700);
+    const result = parseReview(review);
+    if (!inventory) {
+      const notice = 'Claude analyzed this slide directly because Gemini was unavailable.';
+      result.explanation = notice + '\n\n' + result.explanation;
+      result.notes = notice + '\n' + result.notes;
+    }
+    return res.json(result);
   } catch (error) {
     console.error('Study request failed:', error.name, /^(Gemini|Claude) returned HTTP \d+$/.test(error.message) ? error.message : '');
     if (error.provider === 'Gemini' && error.status === 404) {
