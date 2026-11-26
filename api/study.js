@@ -10,7 +10,12 @@ async function request(url, headers, payload, provider) {
     body: JSON.stringify(payload),
     signal: AbortSignal.timeout(52000)
   });
-  if (!response.ok) throw new Error(`${provider} returned HTTP ${response.status}`);
+  if (!response.ok) {
+    const error = new Error(`${provider} returned HTTP ${response.status}`);
+    error.provider = provider;
+    error.status = response.status;
+    throw error;
+  }
   return response.json();
 }
 
@@ -75,16 +80,26 @@ module.exports = async function study(req, res) {
       const answer = await claude(`Answer this study question about slide ${page}. Explain why in simple English. Return plain text. Question: ${question}`, 1400);
       return res.json({ answer });
     }
-    const model = encodeURIComponent(env.GEMINI_MODEL || 'gemini-2.5-flash');
-    const draft = await request(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-      'x-goog-api-key': env.GOOGLE_GENERATIVE_AI_API_KEY
-    }, {
+    const latestFlash = 'gemini-flash-latest';
+    const configured = env.GEMINI_MODEL?.trim().replace(/^models\//, '') || latestFlash;
+    const payload = {
       systemInstruction: { parts: [{ text: instructions }] },
       contents: [{ parts: [
         { text: `Read slide ${page}. Inventory every readable text point and image region. Draft a thorough explanation and ${detail} revision notes. Identify figures and uncertain details.` },
         { inlineData: { mimeType: 'image/jpeg', data: image } }
       ] }]
-    }, 'Gemini');
+    };
+    const generate = model => request(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+      { 'x-goog-api-key': env.GOOGLE_GENERATIVE_AI_API_KEY }, payload, 'Gemini'
+    );
+    let draft;
+    try {
+      draft = await generate(configured);
+    } catch (error) {
+      if (error.status !== 404 || configured === latestFlash) throw error;
+      draft = await generate(latestFlash);
+    }
     const inventory = draft.candidates?.[0]?.content?.parts?.filter(part => !part.thought).map(part => part.text || '').join('');
     if (!inventory?.trim()) throw new Error('Gemini returned no draft');
     const review = await claude(`Independently check the original slide ${page} against this Gemini draft. Correct errors and fill omissions. Return a single JSON object with these fields:
@@ -99,6 +114,9 @@ ${inventory.slice(0, 24000)}`, 4700);
     return res.json(parseReview(review));
   } catch (error) {
     console.error('Study request failed:', error.name, /^(Gemini|Claude) returned HTTP \d+$/.test(error.message) ? error.message : '');
+    if (error.provider === 'Gemini' && error.status === 404) {
+      return res.status(502).json({ error: 'Gemini could not find an available Flash model. Set GEMINI_MODEL to a model enabled for generateContent in your Google AI Studio project and redeploy.' });
+    }
     return res.status(502).json({ error: /^(Gemini|Claude) returned HTTP \d+$/.test(error.message)
       ? `${error.message}. Check the provider key, model access, or API quota.`
       : 'The AI response could not be completed. Try this slide again.' });
