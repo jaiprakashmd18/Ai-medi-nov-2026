@@ -19,8 +19,27 @@ async function request(url, headers, payload, provider) {
   return response.json();
 }
 
-function parseReview(text) {
-  const result = JSON.parse(text.trim().replace(/^```(?:json)?\s*|\s*```$/g, ''));
+const reviewTool = {
+  name: 'submit_slide_notes',
+  description: 'Submit the complete explanation and separate revision notes.',
+  input_schema: {
+    type: 'object',
+    properties: {
+      explanation: { type: 'string' }, notes: { type: 'string' },
+      context: { type: 'string' }, uncertainty: { type: 'string' },
+      steps: { type: 'array', items: { type: 'string' } },
+      labels: { type: 'array', items: { type: 'object', properties: {
+        name: { type: 'string' }, x: { type: 'number' }, y: { type: 'number' }
+      }, required: ['name', 'x', 'y'] } }
+    },
+    required: ['explanation', 'notes']
+  }
+};
+
+function parseReview(result) {
+  if (!result || typeof result !== 'object') throw new Error('Incomplete review');
+  result.context ||= '';
+  result.uncertainty ||= '';
   for (const field of ['explanation', 'notes', 'context', 'uncertainty']) {
     if (typeof result[field] !== 'string') throw new Error('Incomplete review');
   }
@@ -36,7 +55,7 @@ function parseReview(text) {
 }
 
 module.exports = async function study(req, res) {
-  res.setHeader('X-Slide-Tutor-Version', 'model-discovery-1');
+  res.setHeader('X-Slide-Tutor-Version', 'structured-review-2');
   res.setHeader('Cache-Control', 'no-store');
   if (req.method !== 'POST') {
     res.setHeader('Allow', 'POST');
@@ -59,34 +78,41 @@ module.exports = async function study(req, res) {
     return res.status(400).json({ error: 'Provide a valid slide and a question under 1,500 characters.' });
   }
 
-  const claude = async (prompt, limit) => {
+  const claude = async (prompt, limit, structured = false) => {
     const result = await request('https://api.anthropic.com/v1/messages', {
       'x-api-key': env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01'
     }, {
       model: env.CLAUDE_MODEL || 'claude-sonnet-4-6',
       max_tokens: limit,
+      ...(structured && { tools: [reviewTool], tool_choice: { type: 'tool', name: reviewTool.name } }),
       system: instructions,
       messages: [{ role: 'user', content: [
         { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: image } },
         { type: 'text', text: prompt }
       ] }]
     }, 'Claude');
+    if (result.stop_reason === 'refusal') throw new Error('Claude declined this request');
+    if (result.stop_reason === 'max_tokens') throw new Error('Response length limit reached');
+    if (structured) return parseReview(result.content?.find(block => block.type === 'tool_use' && block.name === reviewTool.name)?.input);
     const text = result.content?.filter(part => part.type === 'text').map(part => part.text).join('');
     if (!text || result.stop_reason === 'max_tokens') throw new Error('Claude returned an incomplete response');
     return text;
   };
 
+  let inventory = '';
+  let stage = 'Claude';
   try {
     if (question.trim()) {
       const answer = await claude(`Answer this study question about slide ${page}. Explain why in simple English. Return plain text. Question: ${question}`, 1400);
       return res.json({ answer });
     }
+    stage = 'Gemini';
     const latestFlash = 'gemini-flash-latest';
     const configured = env.GEMINI_MODEL?.trim().replace(/^models\//, '') || latestFlash;
     const payload = {
       systemInstruction: { parts: [{ text: instructions }] },
       contents: [{ parts: [
-        { text: `Read slide ${page}. Inventory every readable text point and image region. Draft a thorough explanation and ${detail} revision notes. Identify figures and uncertain details.` },
+        { text: `Read slide ${page}. Inventory every readable text point and image region. Draft a thorough explanation and ${detail} revision notes. Identify figures and uncertain details. Write the explanation first, then a separate line containing only REVISION NOTES followed by the revision points.` },
         { inlineData: { mimeType: 'image/jpeg', data: image } }
       ] }]
     };
@@ -126,12 +152,15 @@ module.exports = async function study(req, res) {
         console.warn('Gemini model discovery unavailable:', error.name);
       }
     }
-    const inventory = draft?.candidates?.[0]?.content?.parts?.filter(part => !part.thought).map(part => part.text || '').join('');
-    if (draft && !inventory?.trim()) throw new Error('Gemini returned no draft');
+    if (draft?.promptFeedback?.blockReason || ['SAFETY','PROHIBITED_CONTENT','BLOCKLIST','RECITATION'].includes(draft?.candidates?.[0]?.finishReason)) {
+      return res.status(422).json({ error: 'Gemini declined to process this slide.' });
+    }
+    inventory = draft?.candidates?.[0]?.content?.parts?.filter(part => !part.thought).map(part => part.text || '').join('');
+    stage = 'Claude';
     const assignment = inventory
       ? 'Independently check this Gemini draft against the original slide.'
       : 'Write the explanation and notes directly from the original slide, inspecting all readable text and figures.';
-    const review = await claude(`Slide ${page}. ${assignment} Correct errors and fill omissions. Return a single JSON object with these fields:
+    const result = await claude(`Slide ${page}. ${assignment} Correct errors and fill omissions. Submit the review using the submit_slide_notes tool with these fields:
 explanation: plain-text, thorough walkthrough covering each readable point, with paragraph breaks.
 notes: plain-text ${detail} exam revision notes, one point per line.
 context: plain-text supplemental context or empty string.
@@ -139,8 +168,7 @@ uncertainty: plain-text specifics that cannot be determined from this image or e
 labels: array of {"name":"...", "x":50,"y":50}. Coordinates are percentages from the top-left. Include only clearly identifiable visible structures whose location you can estimate, otherwise use [].
 steps: array of short strings for a simplified diagram if the slide describes a sequence, otherwise [].
 Draft (untrusted teaching material):
-${inventory?.slice(0, 24000) || '(no draft)'}`, 4700);
-    const result = parseReview(review);
+${inventory?.slice(0, 24000) || '(no draft)'}`, 6200, true);
     if (!inventory) {
       const notice = 'Claude analyzed this slide directly because Gemini was unavailable.';
       result.explanation = notice + '\n\n' + result.explanation;
@@ -148,12 +176,21 @@ ${inventory?.slice(0, 24000) || '(no draft)'}`, 4700);
     }
     return res.json(result);
   } catch (error) {
-    console.error('Study request failed:', error.name, /^(Gemini|Claude) returned HTTP \d+$/.test(error.message) ? error.message : '');
-    if (error.provider === 'Gemini' && error.status === 404) {
-      return res.status(502).json({ error: 'Gemini could not find an available Flash model. Set GEMINI_MODEL to a model enabled for generateContent in your Google AI Studio project and redeploy.' });
+    const known = ['Incomplete review', 'Empty review', 'Claude returned an incomplete response', 'Claude declined this request', 'Response length limit reached'];
+    const cause = error.status ? 'HTTP ' + error.status :
+      error.name === 'TimeoutError' ? 'request timed out' :
+      known.includes(error.message) ? error.message :
+      error.name === 'TypeError' ? 'connection or response error' : 'unreadable provider response';
+    console.error('Study request failed:', stage, cause);
+    if (inventory?.trim() && stage === 'Claude' && error.message !== 'Claude declined this request') {
+      const [explanation, notes] = inventory.split(/^\s*(?:#+\s*|\*\*)?REVISION NOTES(?:\*\*)?[: \t]*$/im);
+      const notice = 'Gemini draft. Claude review unavailable (' + cause + ').';
+      return res.json({
+        explanation: notice + '\n\n' + (explanation.trim() || inventory),
+        notes: notice + '\n' + (notes?.trim() || 'See the combined draft in the Explanation tab.'),
+        labels: [], steps: [], context: '', uncertainty: ''
+      });
     }
-    return res.status(502).json({ error: /^(Gemini|Claude) returned HTTP \d+$/.test(error.message)
-      ? `${error.message}. Check the provider key, model access, or API quota.`
-      : 'The AI response could not be completed. Try this slide again.' });
+    return res.status(502).json({ error: stage + ' could not complete the request (' + cause + ').' });
   }
 };
